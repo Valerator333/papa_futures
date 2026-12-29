@@ -267,16 +267,123 @@ function selectAlerts(u, items, state, now) {
   return out.sort((a, b) => Math.abs(b.rate) - Math.abs(a.rate));
 }
 
-function block(it, u, now) {
+const fmtAgo = (ms) => {
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return 'только что';
+  if (m < 60) return `${m} мин назад`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} ч ${m % 60} мин назад`;
+  return `${Math.floor(h / 24)} д ${h % 24} ч назад`;
+};
+
+/* ---- links to the exchange pages ---- */
+function futUrl(it) {
+  const s = it.symbol;
+  switch (it.src) {
+    case 'binance_um': return `https://www.binance.com/en/futures/${s}`;
+    case 'binance_cm': return `https://www.binance.com/en/delivery/${s}`;
+    case 'bybit_linear': return s.endsWith('PERP') ? `https://www.bybit.com/trade/futures/usdc/${s}` : `https://www.bybit.com/trade/usdt/${s}`;
+    case 'bybit_inverse': return `https://www.bybit.com/trade/inverse/${s}`;
+    case 'okx': return `https://www.okx.com/trade-swap/${s.toLowerCase()}`;
+    case 'gate_usdt': return `https://www.gate.io/futures/USDT/${s}`;
+    case 'gate_btc': return `https://www.gate.io/futures/BTC/${s}`;
+    case 'mexc': return `https://futures.mexc.com/exchange/${s}`;
+    case 'kucoin': return `https://www.kucoin.com/futures/trade/${s}`;
+  }
+  return '';
+}
+function spotUrl(ex, base) {
+  switch (ex) {
+    case 'Binance': return `https://www.binance.com/en/trade/${base}_USDT?type=spot`;
+    case 'Bybit': return `https://www.bybit.com/en/trade/spot/${base}/USDT`;
+    case 'OKX': return `https://www.okx.com/trade-spot/${base.toLowerCase()}-usdt`;
+    case 'Gate': return `https://www.gate.io/trade/${base}_USDT`;
+    case 'MEXC': return `https://www.mexc.com/exchange/${base}_USDT`;
+    case 'KuCoin': return `https://www.kucoin.com/trade/${base}-USDT`;
+  }
+  return '';
+}
+
+/* ---- spot lists (USDT pairs), refreshed every 6 hours ---- */
+const bases = (syms) => syms.filter((x) => x.endsWith('USDT') && x.length > 4).map((x) => x.slice(0, -4));
+const SPOT = {
+  Binance: async () => bases((await getJson('https://data-api.binance.vision/api/v3/ticker/price')).map((x) => x.symbol)),
+  Bybit: async () => {
+    const j = await getJson('https://api.bybit.com/v5/market/tickers?category=spot');
+    if (j.retCode !== 0) throw new Error(j.retMsg || 'Bybit error');
+    return bases(j.result.list.map((x) => x.symbol));
+  },
+  OKX: async () => bases((await getJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT')).data.map((x) => x.instId.replace('-', ''))),
+  Gate: async () => bases((await getJson('https://api.gateio.ws/api/v4/spot/tickers')).map((x) => x.currency_pair.replace('_', ''))),
+  MEXC: async () => bases((await getJson('https://api.mexc.com/api/v3/ticker/price')).map((x) => x.symbol)),
+  KuCoin: async () => bases((await getJson('https://api.kucoin.com/api/v1/market/allTickers')).data.ticker.map((x) => x.symbol.replace('-', ''))),
+};
+async function refreshSpot(env, users, now) {
+  const cur = { t: 0, d: {}, err: {}, ...(await kget(env, 'spot', {})) };
+  if (now - cur.t < 6 * 3600e3) return cur;
+  const exs = [...new Set(users.flatMap((u) => SRC_KEYS.filter((k) => u.src[k]).map((k) => SOURCES[k].ex)))].filter((e) => SPOT[e]);
+  const res = await Promise.allSettled(exs.map((e) => SPOT[e]()));
+  let failed = false;
+  exs.forEach((e, i) => {
+    if (res[i].status === 'fulfilled' && res[i].value.length) { cur.d[e] = [...new Set(res[i].value)]; delete cur.err[e]; }
+    else { failed = true; cur.err[e] = String(res[i].reason?.message || 'пустой ответ').slice(0, 100); }
+  });
+  cur.t = failed ? now - 5.5 * 3600e3 : now; // after a failure retry in ~30 minutes
+  await kput(env, 'spot', cur);
+  return cur;
+}
+const spotSets = (spot) => Object.fromEntries(Object.entries((spot && spot.d) || {}).map(([e, a]) => [e, new Set(a)]));
+
+/* ---- hedge: opposite position on spot or on another exchange's futures, whichever pays more ---- */
+function buildIndex(items) {
+  const m = new Map();
+  for (const it of items) { if (!m.has(it.base)) m.set(it.base, []); m.get(it.base).push(it); }
+  return m;
+}
+const per8 = (x) => (x.rate * 8) / (x.interval || 8);
+function findHedge(it, idx, sets, u) {
+  const sign = it.rate > 0 ? 1 : -1;
+  const a8 = Math.abs(per8(it));
+  let best = null;
+  // spot: only for a positive rate (long spot against short futures); same exchange preferred
+  if (sign === 1) {
+    const exs = [...new Set(SRC_KEYS.filter((k) => u.src[k]).map((k) => SOURCES[k].ex))];
+    const ex = exs.includes(it.ex) && sets[it.ex]?.has(it.base) ? it.ex : exs.find((e) => sets[e]?.has(it.base));
+    if (ex) best = { type: 'spot', ex, net: a8 };
+  }
+  for (const c of idx.get(it.base) || []) {
+    if (c.ex === it.ex) continue;
+    const net = sign * (per8(it) - per8(c));
+    if (!best || net > best.net + 1e-9) best = { type: 'fut', item: c, net };
+  }
+  return best;
+}
+
+function block(it, u, now, hedge) {
   const arrow = it.rate > 0 ? '📈' : '📉';
+  const link = (url) => (url ? ` <a href="${esc(url)}">🔗</a>` : '');
   let cd = '—';
   if (it.next) cd = `<b>${fmtCd(it.next - now)}</b> (выплата в ${fmtClock(it.next, u.tz)} ${tzLabel(u.tz)})`;
+  let h = '';
+  if (hedge) {
+    const n8 = (hedge.net >= 0 ? '+' : '') + hedge.net.toFixed(Math.abs(hedge.net) >= 0.01 ? 4 : 5) + '%';
+    if (hedge.type === 'spot') {
+      h = `🛡 Перекрыть: 🟢 <b>КУПИТЬ СПОТ</b> · ${esc(hedge.ex)} · ${esc(it.base)}/USDT${link(spotUrl(hedge.ex, it.base))}\n` +
+          `    итого ≈ <b>${n8}</b> за 8ч (без комиссий и спреда)\n`;
+    } else {
+      const c = hedge.item;
+      const side = it.rate > 0 ? '🟢 <b>ЛОНГ</b>' : '🔴 <b>ШОРТ</b>';
+      h = `🛡 Перекрыть: ${side} · ${esc(c.ex)} ${esc(c.market)} · <code>${esc(c.symbol)}</code>${link(futUrl(c))}\n` +
+          `    ставка там ${fmtRate(c.rate)}${c.interval ? ` (${fmtNum(c.interval)}ч)` : ''} · итого ≈ <b>${n8}</b> за 8ч (без комиссий и спреда)\n`;
+    }
+  }
   return (
     `🏦 Биржа: <b>${esc(it.ex)}</b>\n` +
     `📄 Фьючерс: <b>${esc(it.market)}</b> · <code>${esc(it.symbol)}</code>\n` +
-    `🪙 Пара: <b>${esc(it.base)}${it.quote ? '/' + esc(it.quote) : ''}</b>\n` +
+    `🪙 Пара: <b>${esc(it.base)}${it.quote ? '/' + esc(it.quote) : ''}</b>${link(futUrl(it))}\n` +
     `${arrow} Ставка${it.interval ? ` (${fmtNum(it.interval)}ч)` : ''}: <b>${fmtRate(it.rate)}</b>\n` +
     `🎯 Позиция: ${it.rate > 0 ? '🔴 <b>ШОРТ</b> (ставку получают шорты)' : '🟢 <b>ЛОНГ</b> (ставку получают лонги)'}\n` +
+    h +
     `⏳ Отсчёт: ${cd}`
   );
 }
@@ -487,14 +594,22 @@ async function nowScreen(env, u) {
     if (!arr) { missing.push(SOURCES[k].label); continue; }
     for (const a of arr) items.push({ src: k, ex: SOURCES[k].ex, symbol: a[0], base: a[1], quote: a[2], rate: a[3], next: a[4], interval: a[5], market: a[6] });
   }
+  const all = items;
   items = items.filter((it) => pairOk(u, it) && dirOk(u, it.rate));
   items.sort((a, b) => Math.abs(b.rate) - Math.abs(a.rate));
-  const top = items.slice(0, u.mode === 'list' ? 12 : 8);
-  const age = Math.round((now - snap.t) / 60000);
-  let text = `🔍 <b>${u.mode === 'list' ? 'Ваши пары сейчас' : 'Топ ставок по модулю'}</b> · данные ${age} мин назад\n\n`;
-  text += top.length ? top.map((it) => block(it, u, now)).join('\n\n') : 'Нет подходящих данных по текущим фильтрам.';
+  const idx = buildIndex(all);
+  const sets = spotSets(await kget(env, 'spot', null));
+  const parts = [];
+  let len = 400;
+  for (const it of items.slice(0, u.mode === 'list' ? 12 : 8)) {
+    const b = block(it, u, now, findHedge(it, idx, sets, u));
+    if (len + b.length > 3700) break;
+    parts.push(b); len += b.length + 2;
+  }
+  let text = `🔍 <b>Найдено ставок: ${parts.length}</b> · ${fmtAgo(now - snap.t)}\n<i>${u.mode === 'list' ? 'Ваши пары' : 'Топ по модулю'}</i>\n\n`;
+  text += parts.length ? parts.join('\n\n') : 'Нет подходящих данных по текущим фильтрам.';
   if (missing.length) text += `\n\n⚠️ Нет данных: ${esc(missing.join(', '))}`;
-  return { text: text.slice(0, 4000), kb: back };
+  return { text, kb: back };
 }
 
 async function stScreen(env, u) {
@@ -739,9 +854,9 @@ async function trackSources(env, st, now) {
 
 async function adminStatus(env) {
   const now = Date.now();
-  const [snap, adm, ids, me, wh] = await Promise.all([
+  const [snap, adm, ids, me, wh, spot] = await Promise.all([
     kget(env, 'snap', null), admGet(env), kget(env, 'users', []),
-    tg(env, 'getMe', {}), tg(env, 'getWebhookInfo', {}),
+    tg(env, 'getMe', {}), tg(env, 'getWebhookInfo', {}), kget(env, 'spot', null),
   ]);
   const L = ['🛠 <b>Статус бота</b>', ''];
   if (!snap?.run) {
@@ -759,6 +874,12 @@ async function adminStatus(env) {
     else if (s?.ok) L.push(`✅ ${name}: ${s.n} инстр.`);
     else if (s) L.push(`⚠️ ${name}: ${esc(s.err)}`);
     else L.push(`⚪️ ${name}: не опрашивается`);
+  }
+  if (spot) {
+    const parts = [];
+    for (const e of Object.keys(spot.d || {})) parts.push(`✅ ${esc(e)} ${spot.d[e].length}`);
+    for (const e of Object.keys(spot.err || {})) parts.push(`❌ ${esc(e)}: ${esc(spot.err[e])}`);
+    L.push('', '🪙 <b>Спот-списки (для хеджа)</b>', parts.join('\n') || '⚪️ нет данных');
   }
   L.push('', '🤖 <b>Telegram</b>');
   L.push(me.ok ? `✅ Бот: @${esc(me.result.username)}` : `❌ getMe: ${esc(me.description || 'нет ответа')}`);
@@ -796,8 +917,11 @@ async function runCron(env) {
   run.active = users.length;
   const need = [...new Set(users.flatMap((u) => SRC_KEYS.filter((k) => u.src[k])))];
   let data = {}, st = {};
+  const tFetch = Date.now();
   if (need.length) ({ data, st } = await fetchSources(need));
   await trackSources(env, st, now);
+  let sets = {};
+  if (users.length) { try { sets = spotSets(await refreshSpot(env, users, now)); } catch (e) { await reportError(env, 'spot', e); } }
 
   for (const u of users) {
     try {
@@ -808,8 +932,10 @@ async function runCron(env) {
       const hits = selectAlerts(u, items, state, now);
       if (!hits.length) continue;
 
-      const head = `🔔 <b>Ставки финансирования</b> · найдено: ${hits.length}\n\n`;
-      const chunks = chunkBlocks(head, hits.map((it) => block(it, u, now))).slice(0, 5);
+      const idx = buildIndex(items);
+      const sendT = Date.now();
+      const head = `🔍 <b>Найдено ставок: ${hits.length}</b> · ${fmtAgo(sendT - tFetch)}\n\n`;
+      const chunks = chunkBlocks(head, hits.map((it) => block(it, u, sendT, findHedge(it, idx, sets, u)))).slice(0, 5);
       let sent = 0, dirty = false;
       for (const ch of chunks) {
         const r = await tg(env, 'sendMessage', { chat_id: u.id, text: ch.text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
@@ -940,4 +1066,4 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   start().catch((e) => { console.error(e); process.exit(1); });
 }
 
-export { start, runCron, handleUpdate, loadState, persist, KV, SOURCES };
+export { start, runCron, handleUpdate, loadState, persist, KV, SOURCES, findHedge, buildIndex, block, fmtAgo, futUrl, spotUrl };
