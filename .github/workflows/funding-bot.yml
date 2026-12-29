@@ -2,11 +2,12 @@ name: funding-bot
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/15 * * * *'   # safety net: GitHub often delays or skips scheduled runs
   workflow_dispatch:
 
 permissions:
   contents: write
+  actions: write   # lets a run start the next one
 
 # runs never overlap: a new run waits until the previous one has saved its state
 concurrency:
@@ -34,6 +35,7 @@ jobs:
           rm -rf state/.git
 
       - name: Run bot
+        id: bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           STATE_KEY: ${{ secrets.STATE_KEY }}
@@ -59,3 +61,14 @@ jobs:
           git add db.enc
           git commit -q -m "state $(date -u +%FT%TZ)"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" bot-state
+
+      # chain: start the next run right away so the bot does not depend on GitHub's cron delays.
+      # Skipped if the bot failed (the cron above retries) or in single-pass mode (RUN_SECONDS=0).
+      - name: Start next run
+        if: steps.bot.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SECONDS: ${{ vars.RUN_SECONDS }}
+        run: |
+          [ "${RUN_SECONDS:-270}" = "0" ] && exit 0
+          gh workflow run funding-bot.yml --ref "${GITHUB_REF_NAME}" || true
