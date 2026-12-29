@@ -215,6 +215,7 @@ function userDefaults(id) {
     mode: 'all', wl: [], bl: [],
     rep: 'once', cd: 60, before: 0,
     q: { on: false, from: 23, to: 7 }, tz: 2,
+    fees: {}, minNet: 0,
     await: null, pm: null, blocked: false,
   };
 }
@@ -340,52 +341,86 @@ function buildIndex(items) {
   for (const it of items) { if (!m.has(it.base)) m.set(it.base, []); m.get(it.base).push(it); }
   return m;
 }
-const per8 = (x) => (x.rate * 8) / (x.interval || 8);
-function findHedge(it, idx, sets, u) {
+// default taker fees, % per trade (base tiers; the user can override them in the menu)
+const FEE_DEF = { Binance: [0.05, 0.10], Bybit: [0.055, 0.10], OKX: [0.05, 0.10], Gate: [0.05, 0.20], MEXC: [0.02, 0.05], KuCoin: [0.06, 0.10] };
+const feeOf = (u, ex, i) => (u.fees && u.fees[ex] && u.fees[ex][i] != null ? u.fees[ex][i] : FEE_DEF[ex] ? FEE_DEF[ex][i] : i ? 0.1 : 0.05);
+const HOUR = 3600e3, TOL = 2 * 60e3; // funding times closer than 2 min count as simultaneous
+
+/**
+ * Best offsetting position for the found rate. All numbers are % of one leg's notional for ONE funding payment
+ * of the found pair: gross = |rate| received, pnlB = funding of the hedge leg that is actually held through,
+ * fees = taker fees for opening and closing both legs. If the hedge exchange pays at another time, the hedge leg
+ * is opened after its previous payment and closed before the next one, so it never pays funding.
+ */
+function findHedge(it, idx, sets, u, now) {
   const sign = it.rate > 0 ? 1 : -1;
-  const a8 = Math.abs(per8(it));
+  const gross = Math.abs(it.rate);
+  const feeA = 2 * feeOf(u, it.ex, 0);
   let best = null;
-  // spot: only for a positive rate (long spot against short futures); same exchange preferred
-  if (sign === 1) {
+  const take = (c) => { if (!best || c.net > best.net + 1e-9) best = c; };
+
+  if (sign === 1) { // long spot against a short future; same exchange preferred
     const exs = [...new Set(SRC_KEYS.filter((k) => u.src[k]).map((k) => SOURCES[k].ex))];
     const ex = exs.includes(it.ex) && sets[it.ex]?.has(it.base) ? it.ex : exs.find((e) => sets[e]?.has(it.base));
-    if (ex) best = { type: 'spot', ex, net: a8 };
+    if (ex) { const fees = feeA + 2 * feeOf(u, ex, 1); take({ type: 'spot', ex, gross, pnlB: 0, fees, net: gross - fees, mode: 'spot' }); }
   }
   for (const c of idx.get(it.base) || []) {
     if (c.ex === it.ex) continue;
-    const net = sign * (per8(it) - per8(c));
-    if (!best || net > best.net + 1e-9) best = { type: 'fut', item: c, net };
+    const fees = feeA + 2 * feeOf(u, c.ex, 0);
+    let pnlB, mode = 'unknown', entryAfter = null, exitTo = null, tight = false;
+    if (!it.next || !c.next) {
+      pnlB = Math.min(0, -sign * c.rate); // timing unknown: assume the hedge pays if it is unfavourable
+    } else {
+      const iB = (c.interval || 8) * HOUR;
+      const tb = c.next + Math.round((it.next - c.next) / iB) * iB; // hedge payment nearest to ours
+      const d = tb - it.next;
+      if (Math.abs(d) <= TOL) { mode = 'hold'; pnlB = -sign * c.rate; }
+      else {
+        mode = 'avoid'; pnlB = 0;
+        const prevB = d < 0 ? tb : tb - iB, nextB = d > 0 ? tb : tb + iB;
+        entryAfter = prevB > now ? prevB : null;
+        exitTo = nextB;
+        tight = nextB - it.next < 10 * 60e3 || it.next - Math.max(now, prevB) < 3 * 60e3;
+      }
+    }
+    take({ type: 'fut', item: c, gross, pnlB, fees, net: gross + pnlB - fees, mode, entryAfter, exitTo, tight });
   }
   return best;
 }
 
-function block(it, u, now, hedge) {
-  const arrow = it.rate > 0 ? '📈' : '📉';
-  const link = (url) => (url ? ` <a href="${esc(url)}">🔗</a>` : '');
-  let cd = '—';
-  if (it.next) cd = `<b>${fmtCd(it.next - now)}</b> (выплата в ${fmtClock(it.next, u.tz)} ${tzLabel(u.tz)})`;
-  let h = '';
-  if (hedge) {
-    const n8 = (hedge.net >= 0 ? '+' : '') + hedge.net.toFixed(Math.abs(hedge.net) >= 0.01 ? 4 : 5) + '%';
-    if (hedge.type === 'spot') {
-      h = `🛡 Перекрыть: 🟢 <b>КУПИТЬ СПОТ</b> · ${esc(hedge.ex)} · ${esc(it.base)}/USDT${link(spotUrl(hedge.ex, it.base))}\n` +
-          `    итого ≈ <b>${n8}</b> за 8ч (без комиссий и спреда)\n`;
+const fmtNet = (x) => (x >= 0 ? '+' : '') + x.toFixed(Math.abs(x) >= 1 ? 2 : 3) + '%';
+
+function block(it, u, now, h) {
+  const link = (url, text) => (url ? `<a href="${esc(url)}">${text}</a>` : text);
+  const iv = it.interval ? ` (${fmtNum(it.interval)}ч)` : '';
+  let t =
+    `🏦 <b>${esc(it.ex)}</b> · ${esc(it.market)} · <b>${link(futUrl(it), esc(it.base) + (it.quote ? '/' + esc(it.quote) : ''))}</b>\n` +
+    `${it.rate > 0 ? '📈' : '📉'} Ставка${iv}: <b>${fmtRate(it.rate)}</b> · ${it.rate > 0 ? '🔴 <b>ШОРТ</b>' : '🟢 <b>ЛОНГ</b>'}\n`;
+  if (h) {
+    const clk = (ms) => fmtClock(ms, u.tz);
+    if (h.type === 'spot') {
+      t += `🛡 Хедж: 🟢 <b>КУПИТЬ СПОТ</b> · ${esc(h.ex)} · ${link(spotUrl(h.ex, it.base), esc(it.base) + '/USDT')}\n`;
     } else {
-      const c = hedge.item;
-      const side = it.rate > 0 ? '🟢 <b>ЛОНГ</b>' : '🔴 <b>ШОРТ</b>';
-      h = `🛡 Перекрыть: ${side} · ${esc(c.ex)} ${esc(c.market)} · <code>${esc(c.symbol)}</code>${link(futUrl(c))}\n` +
-          `    ставка там ${fmtRate(c.rate)}${c.interval ? ` (${fmtNum(c.interval)}ч)` : ''} · итого ≈ <b>${n8}</b> за 8ч (без комиссий и спреда)\n`;
+      const c = h.item;
+      t += `🛡 Хедж: ${it.rate > 0 ? '🟢 <b>ЛОНГ</b>' : '🔴 <b>ШОРТ</b>'} · ${esc(c.ex)} ${esc(c.market)} · ` +
+           `${link(futUrl(c), esc(c.base) + (c.quote ? '/' + esc(c.quote) : ''))} (${fmtRate(c.rate)}${c.interval ? ', ' + fmtNum(c.interval) + 'ч' : ''})\n`;
+    }
+    let terms = `${fmtNum(h.gross)} ставка`;
+    if (h.pnlB) terms += ` ${h.pnlB > 0 ? '+' : '−'} ${fmtNum(Math.abs(h.pnlB))} хедж`;
+    terms += ` − ${fmtNum(h.fees)} комиссии`;
+    t += `${h.net >= 0 ? '💰' : '⚠️'} Итого: <b>${fmtNet(h.net)}</b> (${terms})\n`;
+    if (h.mode === 'avoid') {
+      t += `⏱ Вход: ${h.entryAfter ? 'после ' + clk(h.entryAfter) : 'сейчас'} · выход: ${clk(it.next)}–${clk(h.exitTo)}, до выплаты хеджа${h.tight ? ' ⚠️ узкое окно' : ''}\n`;
+    } else if (h.mode === 'hold') {
+      t += `⏱ Выплаты совпадают (${clk(it.next)}) — держать обе ноги\n`;
+    } else if (h.mode === 'unknown') {
+      t += `⏱ Время выплат хеджа неизвестно — считаю как совпадающее\n`;
+    } else {
+      t += `⏱ Вход: сейчас · выход: после ${it.next ? clk(it.next) : 'выплаты'}\n`;
     }
   }
-  return (
-    `🏦 Биржа: <b>${esc(it.ex)}</b>\n` +
-    `📄 Фьючерс: <b>${esc(it.market)}</b> · <code>${esc(it.symbol)}</code>\n` +
-    `🪙 Пара: <b>${esc(it.base)}${it.quote ? '/' + esc(it.quote) : ''}</b>${link(futUrl(it))}\n` +
-    `${arrow} Ставка${it.interval ? ` (${fmtNum(it.interval)}ч)` : ''}: <b>${fmtRate(it.rate)}</b>\n` +
-    `🎯 Позиция: ${it.rate > 0 ? '🔴 <b>ШОРТ</b> (ставку получают шорты)' : '🟢 <b>ЛОНГ</b> (ставку получают лонги)'}\n` +
-    h +
-    `⏳ Отсчёт: ${cd}`
-  );
+  const cd = it.next ? `<b>${fmtCd(it.next - now)}</b> (выплата в ${fmtClock(it.next, u.tz)} ${tzLabel(u.tz)})` : '—';
+  return t + `⏳ До выплаты: ${cd}`;
 }
 
 function chunkBlocks(head, blocks, maxLen = 3800) {
@@ -440,6 +475,7 @@ function main(u) {
     `Пары: ${pairs}\n` +
     `Повторы: ${rep}\n` +
     `Уведомлять: ${bf}\n` +
+    `Мин. чистая прибыль: ${u.minNet ? '≥ ' + fmtNum(u.minNet) + '%' : 'выкл'}\n` +
     `Тихие часы: ${qh}`;
   const kb = kbd([
     [btn(u.on ? '🔴 Выключить мониторинг' : '🟢 Включить мониторинг', 'tg')],
@@ -447,6 +483,7 @@ function main(u) {
     [btn('🪙 Пары', 'pr'), btn('🧭 Направление', 'dir')],
     [btn('🔁 Повторы', 'rp'), btn('⏳ До выплаты', 'bf')],
     [btn('🌙 Тихие часы', 'q'), btn('🔍 Сейчас', 'now')],
+    [btn('💸 Комиссии и прибыль', 'fe')],
     [btn('🩺 Статус бирж', 'st'), btn('♻️ Сброс', 'rs')],
   ]);
   return { text, kb };
@@ -568,6 +605,23 @@ function qScreen(u) {
   };
 }
 
+function feScreen(u) {
+  const rows = Object.keys(FEE_DEF).map((ex) => `${ex}: фьючерсы ${fmtNum(feeOf(u, ex, 0))}% · спот ${fmtNum(feeOf(u, ex, 1))}%${u.fees[ex] ? ' ✏️' : ''}`);
+  const ex = Object.keys(FEE_DEF);
+  const kb = [];
+  for (let i = 0; i < ex.length; i += 3) kb.push(ex.slice(i, i + 3).map((e) => btn(e, 'fe:x:' + e)));
+  kb.push([btn('🎯 Мин. прибыль', 'fe:min'), btn('↩️ По умолчанию', 'fe:rs')]);
+  kb.push([btn('◀️ Назад', 'm')]);
+  return {
+    text:
+      `💸 <b>Комиссии и прибыль</b>\n\nКомиссия тейкера, % за одну сделку. Вход и выход обеих ног — это 4 сделки, их стоимость вычитается из итога. ` +
+      `По умолчанию стоят базовые тарифы — укажите свои (VIP-уровень, скидка за токен, мейкер).\n\n${rows.join('\n')}\n\n` +
+      `Мин. чистая прибыль: <b>${u.minNet ? '≥ ' + fmtNum(u.minNet) + '%' : 'выкл'}</b>\n` +
+      `Если задана, бот присылает только пары, у которых итог после комиссий и хеджа не ниже этого значения.`,
+    kb: kbd(kb),
+  };
+}
+
 function rsScreen() {
   return {
     text: `♻️ <b>Сбросить все настройки к значениям по умолчанию?</b>`,
@@ -602,7 +656,7 @@ async function nowScreen(env, u) {
   const parts = [];
   let len = 400;
   for (const it of items.slice(0, u.mode === 'list' ? 12 : 8)) {
-    const b = block(it, u, now, findHedge(it, idx, sets, u));
+    const b = block(it, u, now, findHedge(it, idx, sets, u, now));
     if (len + b.length > 3700) break;
     parts.push(b); len += b.length + 2;
   }
@@ -682,8 +736,23 @@ async function route(env, u, data) {
     case 'cx': {
       u.await = null;
       if (b === 'th') return thScreen(u);
+      if (b === 'fe') return feScreen(u);
       return listScreen(u, b, 0);
     }
+    case 'fe':
+      if (b === 'x' && FEE_DEF[c]) {
+        u.await = 'fee_' + c;
+        return {
+          text: `✏️ <b>${c}</b>: введите комиссию тейкера в % для фьючерсов и для спота через пробел, например <code>0.04 0.08</code>\nОдно число — только для фьючерсов.\n\nСейчас: ${fmtNum(feeOf(u, c, 0))}% / ${fmtNum(feeOf(u, c, 1))}%`,
+          kb: kbd([[btn('✖️ Отмена', 'cx:fe')]]),
+        };
+      }
+      if (b === 'min') {
+        u.await = 'minnet';
+        return { text: `🎯 Введите минимальную чистую прибыль в % после комиссий, например <code>0,15</code>. Ноль выключает фильтр.\n\nСейчас: ${u.minNet ? fmtNum(u.minNet) + '%' : 'выкл'}`, kb: kbd([[btn('✖️ Отмена', 'cx:fe')]]) };
+      }
+      if (b === 'rs') u.fees = {};
+      return feScreen(u);
     case 'dir': if (b) u.dir = b; return dirScreen(u);
     case 'rp':
       if (b === 'once') u.rep = 'once';
@@ -772,6 +841,21 @@ async function onMessage(env, msg) {
     await tg(env, 'deleteMessage', { chat_id: chat, message_id: msg.message_id });
     await show(env, chat, u.pm, listScreen(u, kind, 0));
     if (bad.length) await tg(env, 'sendMessage', { chat_id: chat, text: 'Пропущено (неверный формат): ' + bad.join(', ') });
+    return;
+  } else if (u.await && (u.await.startsWith('fee_') || u.await === 'minnet')) {
+    const nums = text.replace(/,/g, '.').split(/\s+/).map(Number);
+    if (u.await === 'minnet') {
+      if (nums.length !== 1 || !Number.isFinite(nums[0]) || nums[0] < 0 || nums[0] > 100) { await tg(env, 'sendMessage', { chat_id: chat, text: 'Введите число от 0 до 100, например 0,15' }); return; }
+      u.minNet = nums[0];
+    } else {
+      if (nums.length > 2 || nums.some((n) => !Number.isFinite(n) || n < 0 || n > 5)) { await tg(env, 'sendMessage', { chat_id: chat, text: 'Введите одно или два числа от 0 до 5, например 0.04 0.08' }); return; }
+      const ex = u.await.slice(4);
+      u.fees[ex] = [nums[0], nums.length > 1 ? nums[1] : feeOf(u, ex, 1)];
+    }
+    u.await = null;
+    await saveUser(env, u);
+    await tg(env, 'deleteMessage', { chat_id: chat, message_id: msg.message_id });
+    await show(env, chat, u.pm, feScreen(u));
     return;
   } else {
     await tg(env, 'sendMessage', { chat_id: chat, text: 'Откройте меню: /menu' });
@@ -929,13 +1013,18 @@ async function runCron(env) {
       const items = SRC_KEYS.filter((k) => u.src[k] && data[k]).flatMap((k) => data[k]);
       if (!items.length) continue;
       const state = await kget(env, 's:' + u.id, {});
-      const hits = selectAlerts(u, items, state, now);
+      let hits = selectAlerts(u, items, state, now);
       if (!hits.length) continue;
 
       const idx = buildIndex(items);
       const sendT = Date.now();
+      let pairs = hits.map((it) => ({ it, h: findHedge(it, idx, sets, u, sendT) }));
+      if (u.minNet > 0) pairs = pairs.filter((p) => p.h && p.h.net >= u.minNet);
+      if (!pairs.length) continue;
+      pairs.sort((a, b) => (b.h ? b.h.net : -1e9) - (a.h ? a.h.net : -1e9) || Math.abs(b.it.rate) - Math.abs(a.it.rate));
+      hits = pairs.map((p) => p.it);
       const head = `🔍 <b>Найдено ставок: ${hits.length}</b> · ${fmtAgo(sendT - tFetch)}\n\n`;
-      const chunks = chunkBlocks(head, hits.map((it) => block(it, u, sendT, findHedge(it, idx, sets, u)))).slice(0, 5);
+      const chunks = chunkBlocks(head, pairs.map((p) => block(p.it, u, sendT, p.h))).slice(0, 5);
       let sent = 0, dirty = false;
       for (const ch of chunks) {
         const r = await tg(env, 'sendMessage', { chat_id: u.id, text: ch.text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
@@ -1066,4 +1155,4 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   start().catch((e) => { console.error(e); process.exit(1); });
 }
 
-export { start, runCron, handleUpdate, loadState, persist, KV, SOURCES, findHedge, buildIndex, block, fmtAgo, futUrl, spotUrl };
+export { start, runCron, handleUpdate, loadState, persist, KV, SOURCES, findHedge, buildIndex, block, fmtAgo, futUrl, spotUrl, userDefaults };
