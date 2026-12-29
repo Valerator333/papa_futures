@@ -1,0 +1,61 @@
+name: funding-bot
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# runs never overlap: a new run waits until the previous one has saved its state
+concurrency:
+  group: funding-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Restore state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --quiet --depth 1 --branch bot-state \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" state 2>/dev/null \
+            || mkdir -p state
+          rm -rf state/.git
+
+      - name: Run bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          ALLOWED_USERS: ${{ secrets.ALLOWED_USERS }}
+          RELAY_URL: ${{ secrets.RELAY_URL }}
+          RELAY_KEY: ${{ secrets.RELAY_KEY }}
+          RUN_SECONDS: ${{ vars.RUN_SECONDS }}
+        run: |
+          if [ -z "$RUN_SECONDS" ]; then unset RUN_SECONDS; fi
+          node bot.mjs
+
+      - name: Save state
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f state/db.enc ] || exit 0
+          cd state
+          git init -q -b bot-state
+          git config user.name "funding-bot"
+          git config user.email "funding-bot@users.noreply.github.com"
+          git add db.enc
+          git commit -q -m "state $(date -u +%FT%TZ)"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" bot-state
